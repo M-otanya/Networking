@@ -9,25 +9,27 @@
 
 ## Project overview
 
-NexPay provisions a secure, repeatable AWS networking foundation for web and application workloads using Terraform. The architecture separates public-facing services from private application servers across two Availability Zones, with dedicated routing and access controls.
+NexPay is an AWS networking and infrastructure-as-code project designed to establish a secure, scalable three-tier application environment across multiple Availability Zones and interconnected VPCs. Terraform provides repeatable infrastructure provisioning, while AWS networking, compute, database and monitoring services form a unified architecture.
 
 ## Problem the project solves
 
-Applications need to remain accessible to users without exposing internal workloads directly to the internet. Manually configuring cloud networks can also introduce inconsistent routing, excessive permissions and configuration drift.
+Organizations need to expose applications to customers without exposing internal services or sensitive databases directly to the internet. They also need to handle changing traffic demand, connect isolated environments, monitor network activity and avoid inconsistent manual infrastructure configuration.
 
 NexPay addresses these challenges through:
 
-- **Network isolation:** public web servers and private application servers occupy separate subnets.
-- **Controlled communication:** security group references restrict application access to the web tier and establish a database access boundary.
-- **Private outbound connectivity:** a NAT Gateway allows private instances to reach external services without assigning them public IP addresses.
-- **Multi-AZ placement:** web and application instances are distributed across two Availability Zones.
-- **Repeatable provisioning:** Terraform defines the infrastructure in version-controlled configuration, reducing manual setup and configuration drift.
+- **Network isolation:** separate public web, private application and isolated database subnets.
+- **Controlled communication:** security group references and subnet-level network ACLs define network boundaries.
+- **Reliable application delivery:** an Application Load Balancer distributes requests across healthy web instances, with Auto Scaling responding to CPU demand.
+- **Private connectivity:** NAT provides outbound internet access, an S3 gateway endpoint provides private AWS service access, and Transit Gateway connects production, development and shared-services networks.
+- **Protected data storage:** PostgreSQL on Amazon RDS uses private connectivity, encrypted storage, managed credentials and automated backups.
+- **Operational visibility:** VPC Flow Logs, CloudWatch, SNS and AWS Budgets provide network telemetry, health alerts and spending notifications.
+- **Infrastructure consistency:** Terraform defines the environment in version-controlled configuration, reducing manual provisioning and configuration drift.
 
 ## Infrastructure architecture
 
 ![NexPay multi-AZ architecture](docs/architecture.svg)
 
-The diagram illustrates the network topology using the repository's example CIDR configuration.
+The diagram presents the complete target architecture defined by the project, using the repository's example CIDRs. The Terraform plan is the authoritative view of resources selected for any individual deployment.
 
 ### Network addressing
 
@@ -35,16 +37,21 @@ The diagram illustrates the network topology using the repository's example CIDR
 | --- | --- | --- |
 | Public web tier | 10.10.1.0/24 | 10.10.2.0/24 |
 | Private application tier | 10.10.11.0/24 | 10.10.12.0/24 |
+| Isolated database tier | 10.10.21.0/24 | 10.10.22.0/24 |
 
-Production VPC: `10.10.0.0/16`. Actual AZ names are discovered from the selected AWS region.
+Production VPC: `10.10.0.0/16`. Development VPC: `10.20.0.0/16`. Shared-services VPC: `10.30.0.0/16`. Actual AZ names are discovered from the selected AWS region.
 
 ### Traffic flow
 
-- **Inbound:** Internet → Internet Gateway → public web EC2 on HTTP port 80.
-- **Internal:** Web tier → private application tier on TCP 8080, using the VPC local route and security group references. NAT is not involved in this path.
-- **Outbound:** Private application instance → private route table → NAT Gateway in the first public subnet → Internet Gateway → internet. Unsolicited internet connections cannot be initiated through the NAT Gateway.
+- **Application delivery:** Internet → Internet Gateway → Application Load Balancer → HTTP target group → web EC2 instances on port 80.
+- **Internal application traffic:** Web tier → private application tier on TCP 8080 using local VPC routing and security group references.
+- **Database traffic:** Application tier → private PostgreSQL RDS endpoint on TCP 5432.
+- **Internet egress:** Private application subnets → NAT Gateway with Elastic IP → Internet Gateway → internet.
+- **AWS service access:** Private route table → S3 gateway VPC endpoint → Amazon S3, without traversing NAT.
+- **Inter-VPC communication:** Production private subnets → Transit Gateway → development or shared-services VPC, with return routes to production. Direct spoke-to-spoke routing is not defined.
+- **Monitoring:** VPC Flow Logs deliver network metadata to CloudWatch Logs; ALB health alarms publish to SNS, and AWS Budgets sends spending notifications.
 
-The EC2 instances host simple demonstration HTTP services; they do not implement an actual payment system or application proxy.
+The compute workloads serve simple demonstration HTTP endpoints; this is an infrastructure project rather than a payment-processing application or implemented web-to-app proxy.
 
 ## Infrastructure components
 
@@ -58,6 +65,14 @@ The EC2 instances host simple demonstration HTTP services; they do not implement
 | Security groups | Stateful tier-level access rules |
 | Network ACLs | Stateless subnet-level controls |
 | EC2 and launch templates | Repeatable web and application compute |
+| Application Load Balancer | HTTP listeners, target groups and health checks |
+| EC2 Auto Scaling | Multi-AZ web capacity and CPU target tracking |
+| Amazon RDS PostgreSQL | Encrypted database storage, backups and private connectivity |
+| AWS Secrets Manager | RDS-managed master credentials |
+| VPC Flow Logs and CloudWatch | Network telemetry and unhealthy-target alarms |
+| Amazon SNS and AWS Budgets | Operational and spending notifications |
+| S3 gateway VPC endpoint | Private routing to Amazon S3 |
+| AWS Transit Gateway | Hub-and-spoke routing between three VPCs |
 
 ## Security and controlled access
 
@@ -69,7 +84,11 @@ The EC2 instances host simple demonstration HTTP services; they do not implement
 
 Security groups are stateful; network ACLs are stateless. The current custom NACLs allow all traffic, leaving tier-level restrictions to security groups.
 
-The database security group defines a PostgreSQL access boundary; no database server is provisioned by the active configuration.
+The database tier uses isolated subnets with local routes, a DB subnet group and a security group that permits PostgreSQL from the application tier. The RDS configuration supports Multi-AZ deployment, encrypted storage and seven-day backup retention.
+
+The web security group currently permits direct HTTP from the internet. Restricting web ingress to the ALB security group and configuring HTTPS are recommended hardening measures. For controlled tester access, a corporate VPN with a fixed public egress address can be allowlisted at the ALB security group; this is a design recommendation, not an existing restriction.
+
+Auto Scaling uses the web launch template and CPU target tracking at 60%. Standalone web instances and the scaling group can coexist in the target group.
 
 ## Repository structure
 
@@ -119,14 +138,20 @@ Inspect the plan for unexpected replacement, deletion and costs before approving
 
 | Check | Expected result |
 | --- | --- |
-| VPC and subnets | Two public and two private subnets in two AZs |
+| VPC and subnets | Public, private application and isolated database networks across two AZs |
 | Public route table | Default route through Internet Gateway |
 | Private route table | Default route through NAT Gateway |
 | Web EC2 | HTTP response from public IP after initialization |
 | Private application EC2 | No public IPv4 address; application port restricted to web SG |
 | Database SG | PostgreSQL ingress restricted to application SG |
+| Load balancing | Healthy HTTP targets and working ALB DNS |
+| Auto Scaling | Desired capacity and CPU target tracking |
+| RDS | Private endpoint, encrypted storage and backups |
+| Monitoring | Flow logs, health alarm and confirmed SNS subscription |
+| S3 endpoint | Gateway endpoint route in private route table |
+| Transit Gateway | Attachments and bidirectional production-to-spoke routes |
 
-Use Terraform outputs and the AWS console to verify resource IDs and routing. To test a web server from PowerShell:
+Use Terraform outputs and the AWS console to verify resources present in the selected deployment. To test a web server from PowerShell:
 
 ```powershell
 terraform output web_public_ips
@@ -137,7 +162,9 @@ curl.exe http://<WEB_PUBLIC_IP>
 
 - The shared NAT Gateway creates an Availability Zone dependency and may incur cross-AZ data transfer charges.
 - Public web instances accept HTTP on port 80; private application instances accept TCP 8080 from the web security group.
-- NAT Gateway, public IPv4 addresses and EC2 instances can incur recurring charges.
+- NAT Gateway, public IPv4 addresses, EC2, ALB, RDS, monitoring and Transit Gateway can incur recurring charges.
+- AWS Budgets provides notifications rather than a hard spending cap.
+- The example RDS setting is single-AZ; database Multi-AZ is configurable.
 - Review Terraform plans before applying changes and inspect the AWS console to verify the resulting resources.
 
 ### Cleanup
@@ -153,4 +180,7 @@ terraform destroy
 
 - [Amazon VPC documentation](https://docs.aws.amazon.com/vpc/)
 - [Amazon EC2 documentation](https://docs.aws.amazon.com/ec2/)
+- [Elastic Load Balancing](https://docs.aws.amazon.com/elasticloadbalancing/)
+- [Amazon RDS](https://docs.aws.amazon.com/rds/)
+- [AWS Transit Gateway](https://docs.aws.amazon.com/vpc/latest/tgw/)
 - [Terraform AWS provider](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
